@@ -82,16 +82,16 @@ parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --quick) QUICK=1; shift ;;
-            --new-peer) NEW_PEER=1; raw_name="$2"; shift 2 ;;
+            --new-peer) [ -n "$2" ] || usage "Missing peer name for '--new-peer'."; NEW_PEER=1; raw_name="$2"; shift 2 ;;
             --list-peers) LIST_PEERS=1; shift ;;
-            --rm-peer) RM_PEER=1; raw_name="$2"; shift 2 ;;
-            --qr-peer) QR_PEER=1; raw_name="$2"; shift 2 ;;
+            --rm-peer) [ -n "$2" ] || usage "Missing peer name for '--rm-peer'."; RM_PEER=1; raw_name="$2"; shift 2 ;;
+            --qr-peer) [ -n "$2" ] || usage "Missing peer name for '--qr-peer'."; QR_PEER=1; raw_name="$2"; shift 2 ;;
             --uninstall) UNINSTALL=1; shift ;;
-            --addr) SERVER_ADDR="$2"; shift 2 ;;
-            --port) PORT="$2"; shift 2 ;;
-            --name) FIRST_PEER="$2"; shift 2 ;;
-            --dns1) DNS1="$2"; shift 2 ;;
-            --dns2) DNS2="$2"; shift 2 ;;
+            --addr) [ -n "$2" ] || usage "Missing value for '--addr'."; SERVER_ADDR="$2"; shift 2 ;;
+            --port) [ -n "$2" ] || usage "Missing value for '--port'."; PORT="$2"; shift 2 ;;
+            --name) [ -n "$2" ] || usage "Missing value for '--name'."; FIRST_PEER="$2"; shift 2 ;;
+            --dns1) [ -n "$2" ] || usage "Missing value for '--dns1'."; DNS1="$2"; shift 2 ;;
+            --dns2) [ -n "$2" ] || usage "Missing value for '--dns2'."; DNS2="$2"; shift 2 ;;
             -y|--yes) YES=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) usage "Unknown option: $1"; exit 1 ;;
@@ -101,8 +101,9 @@ parse_args() {
 
 validate_args() {
     [ "$QUICK" = 1 ] && [ -e "$WG_CONFIG" ] && usage "Cannot use '--quick' with existing setup."
-    [ "$(($NEW_PEER + $LIST_PEERS + $RM_PEER + $QR_PEER))" -gt 1 ] && usage "Only one action allowed."
-    [ "$UNINSTALL" = 1 ] && [ "$(($NEW_PEER + $LIST_PEERS + $RM_PEER + $QR_PEER + $QUICK))" -gt 0 ] && usage "'--uninstall' cannot combine with other actions."
+    local action_count=$((NEW_PEER + LIST_PEERS + RM_PEER + QR_PEER))
+    [ "$action_count" -gt 1 ] && usage "Only one action allowed."
+    [ "$UNINSTALL" = 1 ] && [ "$((NEW_PEER + LIST_PEERS + RM_PEER + QR_PEER + QUICK))" -gt 0 ] && usage "'--uninstall' cannot combine with other actions."
     if [ ! -e "$WG_CONFIG" ]; then
         local msg="Setup WireGuard first to"
         [ "$NEW_PEER" = 1 ] && abort "$msg add a peer."
@@ -112,9 +113,12 @@ validate_args() {
         [ "$UNINSTALL" = 1 ] && abort "No WireGuard to uninstall."
     fi
     [ "$NEW_PEER" = 1 ] && clean_name && [ -z "$peer" ] && abort "Peer name must be alphanumeric with '-' or '_'."
-    [ "$RM_PEER" = 1 ] || [ "$QR_PEER" = 1 ] && clean_name && { [ -z "$peer" ] || ! grep -q "^# BEGIN $peer$" "$WG_CONFIG"; } && abort "Invalid or missing peer."
+    if [ "$RM_PEER" = 1 ] || [ "$QR_PEER" = 1 ]; then
+        clean_name
+        { [ -z "$peer" ] || ! grep -q "^# BEGIN $peer$" "$WG_CONFIG"; } && abort "Invalid or missing peer."
+    fi
     [ -n "$SERVER_ADDR" ] && ! { is_fqdn "$SERVER_ADDR" || valid_ip "$SERVER_ADDR" || valid_ip6 "$SERVER_ADDR"; } && abort "Address must be FQDN, IPv4, or IPv6."
-    [ -n "$PORT" ] && { [[ ! "$PORT" =~ ^[0-9]+$ || "$PORT" -gt 65535 ]]; } && abort "Port must be 1-65535."
+    [ -n "$PORT" ] && { [[ ! "$PORT" =~ ^[0-9]+$ || "$PORT" -lt 1 || "$PORT" -gt 65535 ]]; } && abort "Port must be 1-65535."
     [ -n "$DNS1" ] && ! { valid_ip "$DNS1" || valid_ip6 "$DNS1"; } && abort "DNS1 must be valid IPv4 or IPv6."
     [ -n "$DNS2" ] && ! { valid_ip "$DNS2" || valid_ip6 "$DNS2"; } && abort "DNS2 must be valid IPv4 or IPv6."
     [ -z "$DNS1" ] && [ -n "$DNS2" ] && abort "DNS1 required with DNS2."
@@ -177,7 +181,8 @@ Setup Options:
 
 Run without options for interactive mode.
 EOF
-    exit 1
+    [ -n "$1" ] && exit 1
+    exit 0
 }
 
 welcome() {
@@ -288,7 +293,7 @@ set_port() {
         echo -e "\nChoose WireGuard port [51820]:"
         read -r p
         PORT="${p:-51820}"
-        until [[ "$PORT" =~ ^[0-9]+$ && "$PORT" -le 65535 ]]; do
+        until [[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]]; do
             echo "Invalid port."
             read -r p
             PORT="${p:-51820}"
@@ -578,6 +583,18 @@ remove_peer() {
     echo "Removed '$peer'."
 }
 
+remove_peer_by_name() {
+    local peer="$1"
+    local public_key
+    public_key=$(sed -n "/^# BEGIN $peer$/,/^# END $peer$/p" "$WG_CONFIG" | grep -m 1 '^PublicKey =' | awk '{print $3}')
+    [ -n "$public_key" ] && wg set wg0 peer "$public_key" remove
+    sed -i "/^# BEGIN $peer$/,/^# END $peer$/d" "$WG_CONFIG"
+    local out_dir="$HOME/"
+    [ -n "$SUDO_USER" ] && [ -d "$(getent passwd "$SUDO_USER" | cut -d: -f6)" ] && out_dir="$(getent passwd "$SUDO_USER" | cut -d: -f6)/"
+    rm -f "${out_dir}${peer}.conf"
+    echo "Removed '$peer'."
+}
+
 show_qr() {
     echo "Select peer for QR:"
     list_peers
@@ -595,7 +612,22 @@ show_qr() {
     echo "QR for '$peer' shown."
 }
 
+show_qr_by_name() {
+    local peer="$1"
+    local out_dir="$HOME/"
+    [ -n "$SUDO_USER" ] && [ -d "$(getent passwd "$SUDO_USER" | cut -d: -f6)" ] && out_dir="$(getent passwd "$SUDO_USER" | cut -d: -f6)/"
+    [ -f "${out_dir}${peer}.conf" ] || abort "Config for '$peer' not found."
+    qrencode -t UTF8 < "${out_dir}${peer}.conf"
+    echo "QR for '$peer' shown."
+}
+
 uninstall_wg() {
+    if [ "$YES" != 1 ]; then
+        read -r -p "Remove WireGuard and all peer configurations? [y/N]: " confirm
+        [[ "$confirm" =~ ^([yY]|yes|YES)$ ]] || { echo "Uninstall cancelled."; exit 0; }
+    fi
+    [ -e "$WG_CONFIG" ] && PORT="${PORT:-$(awk '/^ListenPort =/{print $3; exit}' "$WG_CONFIG")}"
+    [ -e "$WG_CONFIG" ] && grep -q 'fddd:2c4:2c4:2c4::' "$WG_CONFIG" && IP6="detected"
     systemctl disable wg-quick@wg0.service >/dev/null 2>&1
     systemctl stop wg-quick@wg0.service >/dev/null 2>&1
 
@@ -605,6 +637,16 @@ uninstall_wg() {
     [ -n "$IP6" ] && sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1
 
     local net_if=$(ip route | grep default | awk '{print $5}' | head -1)
+    if systemctl is-active --quiet firewalld.service; then
+        firewall-cmd --remove-port="$PORT"/udp --permanent >/dev/null 2>&1
+        firewall-cmd --zone=trusted --remove-source="10.7.0.0/24" --permanent >/dev/null 2>&1
+        firewall-cmd --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.7.0.0/24 ! -d 10.7.0.0/24 -j MASQUERADE --permanent >/dev/null 2>&1
+        if [ -n "$IP6" ]; then
+            firewall-cmd --zone=trusted --remove-source="fddd:2c4:2c4:2c4::/64" --permanent >/dev/null 2>&1
+            firewall-cmd --direct --remove-rule ipv6 nat POSTROUTING 0 -s fddd:2c4:2c4:2c4::/64 ! -d fddd:2c4:2c4:2c4::/64 -j MASQUERADE --permanent >/dev/null 2>&1
+        fi
+        firewall-cmd --reload >/dev/null 2>&1
+    fi
     if [ -n "$net_if" ]; then
         iptables -D INPUT -p udp --dport "$PORT" -j ACCEPT 2>/dev/null
         iptables -D FORWARD -s 10.7.0.0/24 -j ACCEPT 2>/dev/null
@@ -648,16 +690,6 @@ set_new_peer() {
 
 setup_wg() {
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    command -v ip >/dev/null 2>&1 || abort "Required command 'ip' not found."
-    command -v wg >/dev/null 2>&1 && [ -e "$WG_CONFIG" ] || command -v curl >/dev/null 2>&1 || abort "Required command 'curl' not found."
-    
-    root_check
-    bash_check
-    kernel_check
-    os_detect
-    os_ver_check
-    container_check
-
     WG_CONFIG="/etc/wireguard/wg0.conf"
 
     QUICK=0
@@ -681,6 +713,20 @@ setup_wg() {
     parse_args "$@"
     validate_args
 
+    root_check
+    bash_check
+    kernel_check
+    os_detect
+    os_ver_check
+    container_check
+
+    command -v ip >/dev/null 2>&1 || abort "Required command 'ip' not found."
+    if [ -e "$WG_CONFIG" ]; then
+        command -v wg >/dev/null 2>&1 || abort "Required command 'wg' not found."
+    else
+        command -v curl >/dev/null 2>&1 || abort "Required command 'curl' not found."
+    fi
+
     if [ "$NEW_PEER" = 1 ]; then
         banner
         clean_name
@@ -702,14 +748,14 @@ setup_wg() {
     if [ "$RM_PEER" = 1 ]; then
         banner
         clean_name
-        remove_peer
+        remove_peer_by_name "$peer"
         exit 0
     fi
 
     if [ "$QR_PEER" = 1 ]; then
         banner
         clean_name
-        show_qr
+        show_qr_by_name "$peer"
         exit 0
     fi
 
